@@ -1,0 +1,14 @@
+# build output
+*.elf
+*.o
+
+# runtime / capture dirs (never commit console dumps or logs)
+dump/
+dump_modules/
+*.log
+__pycache__/
+*.pyc
+
+# payload state files if copied here
+patches.txt
+mode.txt
