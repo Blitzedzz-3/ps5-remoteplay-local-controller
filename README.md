@@ -2,32 +2,34 @@
 
 Keeps a controller connected directly to the PS5 working while an official Remote Play session is running.
 
-**Status: working on PS5 firmware 14.23** (`r230729/releases/14.23`), tested 2026-12-26. Requires an existing userland jailbreak with an ELF loader on TCP 9021 (e.g. ElNino). In-memory only, nothing is written to the console.
+**Status: working on PS5 firmware 14.23** (`r230729/releases/14.23`). Requires an existing userland jailbreak with an ELF loader on TCP 9021 (e.g. ElNino). In-memory only, nothing is written to the console.
 
 ## The problem
 
-Remote Play's controller is a virtual DualSense. When a controller connected directly to the PS5 picks the same PS5 user that Remote Play is using, the login manager (`SceShellUI` → `Sce.Vsh.ShellUI.LoginMgr.dll.sprx`) evicts the existing controller via `sceMbusDisconnectDevice`. The official Remote Play session then ends.
+Remote Play's controller is a virtual DualSense. When a controller connected directly to the PS5 picks the same PS5 user that Remote Play is using, the login manager (`SceShellUI`) runs device-exclusion code that evicts the Remote Play virtual pad via `sceMbusDisconnectDevice` → the Remote Play session ends.
 
-`rplc` patches `sceMbusDisconnectDevice` in `libSceMbus.sprx` (+0x43d0) to:
+`rplc` patches the **decision** in SceShellUI's login manager (`leonardo.cpp` `exclusionExclusiveDevice`, DualSense path) so it skips the Remote Play pad disconnect entirely:
 
-```asm
-xor eax, eax    ; 31 c0
-ret             ; c3
-```
+| SceShellUI main offset | original | patched | effect |
+| --- | --- | --- | --- |
+| `+0x369e76` | `48 8b bd f0 fc ff ff` | `e9 27 03 00 00 90 90` | jump over both disconnect calls to the device-skip label |
 
-So eviction attempts return success without disconnecting anything, and the local controller stays active alongside the Remote Play session.
+No function is stubbed; all other `sceMbusDisconnectDevice` calls keep working normally. The patch checks the original bytes before writing anything.
+
+`bypass-all` additionally patches the base `controller.cpp` exclusion path (`+0x3592b6`, `+0x3592cb`) for non-DualSense controllers / Move.
 
 ## Modes
 
-Mode is chosen over the control socket (the receiver sends `MODE <mode>` on connect) or `/data/rplc/mode.txt`. Multiple modes can be comma-separated (`nodisconnect,dump`). If neither is present, it defaults to **`nodisconnect`**.
+Mode is chosen over the control socket (the receiver sends `MODE <mode>` on connect) or `/data/rplc/mode.txt`. Multiple modes can be comma-separated. If neither is present, it defaults to **`bypass`**.
 
 | mode | what it does |
 | --- | --- |
-| `nodisconnect` (default) | stubs `sceMbusDisconnectDevice` (`WNxCIjZdcTo`) to `xor eax,eax; ret` in the `libSceMbus` copies used by SceShellCore / SceRemotePlay / SceShellUI. Records original bytes in `/data/rplc/patches.txt`. |
+| `bypass` (default) | applies the targeted SceShellUI `+0x369e76` patch (DualSense / leonardo path). |
+| `bypass-all` | `bypass` plus the base controller exclusion branch patches for other controller types. |
+| `restore` | puts original bytes back using `/data/rplc/patches.txt` (same boot only). |
+| `status` | read-only: pids, module bases/paths, resolves Mbus / RemotePlay / Pad / HidControl NIDs. |
 | `dump` | raw-dumps mapped images of `SceShellCore`, `SceRemotePlay` and relevant libs to `/data/rplc/dumps/`, streams them to the receiver. |
 | `modules` | enumerates every loaded module in `SceShellCore`, `SceShellUI`, `SceRemotePlay`, scans for LoginMgr strings, dumps matches + main modules. |
-| `status` | read-only: pids, module bases/paths, resolves Mbus / RemotePlay / Pad / HidControl NIDs. |
-| `restore` | puts the original bytes back using `/data/rplc/patches.txt` (same boot only). |
 
 A reboot also clears the patch.
 
@@ -44,7 +46,7 @@ Output: `rplc.elf`.
 
 ## Run
 
-### No receiver (default `nodisconnect`)
+### No receiver (default `bypass`)
 
 Just send the ELF to the console's elfldr:
 
@@ -52,7 +54,7 @@ Just send the ELF to the console's elfldr:
 nc -q 0 <ps5-ip> 9021 < rplc.elf
 ```
 
-The payload waits ~2 s for a host receiver, finds none, applies `nodisconnect`, logs to `/data/rplc/rplc.log`, and shows a toast. No host helper needed.
+The payload waits ~2 s for a host receiver, finds none, applies `bypass`, logs to `/data/rplc/rplc.log`, and shows a toast. No host helper needed.
 
 ### With the receiver (dumps / other modes)
 
@@ -77,7 +79,7 @@ You can also write the mode to `/data/rplc/mode.txt` (host-sent mode takes prior
 ## Notes
 
 - Not affiliated with Sony. Use on your own console, at your own risk.
-- Only the `libSceMbus` `sceMbusDisconnectDevice` entry is modified, in memory. Reboot or `--mode restore` undoes it.
+- Only the SceShellUI main module's exclusion branch is modified, in memory. Reboot or `--mode restore` undoes it.
 - The mapped-image dump code is there for porting to other firmware/versions; module-relative offsets from the 14.23 analysis are in [`docs/14.23-notes.md`](docs/14.23-notes.md).
 
 ## Credits

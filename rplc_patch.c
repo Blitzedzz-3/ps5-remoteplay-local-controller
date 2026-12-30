@@ -1,6 +1,6 @@
 #include <errno.h>
-#include <signal.h>
 #include <fcntl.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -17,127 +17,218 @@
 #define NID_MBUS_INFO     "RsKVKhSWt28"  // sceMbusGetDeviceInfo_
 #define NID_MBUS_DISC     "WNxCIjZdcTo"  // sceMbusDisconnectDevice
 
-// stub: xor eax, eax ; ret -> "success, nothing disconnected"
-static const uint8_t DISC_STUB[3] = {0x31, 0xc0, 0xc3};
+#define BYPASS_PROC "SceShellUI"
 
-// these are the processes that could be doing the same-user eviction.
-// if the login manager turns out to live somewhere else, status will tell us.
-static const char *TARGETS[] = {"SceShellCore", "SceRemotePlay", "SceShellUI", NULL};
+//-----------------------------------------------------------------------------
+// Purpose: description of one instruction patch in SceShellUI main.
+//
+// offsets are module-relative (fixed for the whole 14.23 build), not absolute,
+// so they survive aslr across reboots. original bytes are checked first; if
+// the build doesn't match we refuse to touch anything.
+//-----------------------------------------------------------------------------
+typedef struct patch_spec {
+    const char *id;
+    uint32_t offset;
+    size_t size;
+    uint8_t orig[16];
+    uint8_t repl[16];
+} patch_spec_t;
 
-static void hexdump(const char *prefix, const uint8_t *p, size_t n, char *out, size_t outsz) {
+//-----------------------------------------------------------------------------
+// leonardo.cpp exclusionExclusiveDevice: this is the one that evicts the
+// Remote Play virtual pad when a local DualSense is assigned to the same user.
+//
+// at 0x175de76 it was about to call the DisconnectDevice wrapper (and then a
+// second type-4/subtype-1 query + disconnect). jump straight to the loop
+// "skip this device" label 0x175e1a2 instead, so no disconnect is attempted at
+// all. function still returns 1 like it normally does.
+//-----------------------------------------------------------------------------
+static const patch_spec_t LEONARDO_PATCH[] = {
+    {
+        "leonardo_skip_rp_evict",
+        0x369e76, 7,
+        {0x48, 0x8b, 0xbd, 0xf0, 0xfc, 0xff, 0xff},
+        {0xe9, 0x27, 0x03, 0x00, 0x00, 0x90, 0x90},
+    },
+};
+
+//-----------------------------------------------------------------------------
+// controller.cpp exclusionExclusiveDevice: base-class path used by other
+// controller types / Move. only needed if a non-DualSense controller still
+// evicts the Remote Play pad. keeps the function's normal "return 1".
+//-----------------------------------------------------------------------------
+static const patch_spec_t CONTROLLER_PATCH[] = {
+    {
+        "controller_skip_branch_a",
+        0x3592b6, 2,
+        {0x74, 0x19},
+        {0x90, 0x90},
+    },
+    {
+        "controller_skip_branch_b",
+        0x3592cb, 6,
+        {0x0f, 0x85, 0x32, 0x03, 0x00, 0x00},
+        {0xe9, 0x33, 0x03, 0x00, 0x00, 0x90},
+    },
+};
+
+static void to_hex(const uint8_t *in, size_t n, char *out, size_t outsz) {
     size_t j = 0;
 
     for(size_t i = 0; i < n && j + 3 < outsz; i++) {
-        j += (size_t)snprintf(out + j, outsz - j, "%02x", p[i]);
+        j += (size_t)snprintf(out + j, outsz - j, "%02x", in[i]);
     }
     out[j] = 0;
-    (void)prefix;
+}
+
+static int from_hex(const char *hex, uint8_t *out, size_t outsz) {
+    size_t len = strlen(hex);
+
+    if(len == 0 || (len & 1) || len / 2 > outsz) return -1;
+    for(size_t i = 0; i < len / 2; i++) {
+        unsigned int b;
+
+        if(sscanf(hex + i * 2, "%2x", &b) != 1) return -1;
+        out[i] = (uint8_t)b;
+    }
+    return (int)(len / 2);
 }
 
 //-----------------------------------------------------------------------------
-// Purpose: no-op sceMbusDisconnectDevice in one process.
+// Purpose: apply a set of module-relative patches to SceShellUI main.
 //
-// the login manager calls this to kick the existing pad off a user when a
-// local controller grabs that same user. remote play's pad gets kicked ->
-// session says "Server shutting down". if disconnect just lies and returns 0
-// then both pads stay bound and maybe the stream survives.
+// first pass checks every site is either the expected original or already
+// replaced; any surprise aborts the whole run. originals get written to the
+// patch db BEFORE any code is touched so restore always has a way back.
 //-----------------------------------------------------------------------------
-static int patch_disconnect_one(pid_t pid, const char *comm, int *patched, int *failed) {
-    uint32_t handle = 0;
-    intptr_t addr, base = 0;
-    size_t mapsize = 0;
+static int apply_specs(pid_t pid, intptr_t base, const patch_spec_t *specs,
+                       size_t count, int serve_sock) {
     uint8_t cur[16];
-    char hex[64];
-    char line[128];
+    int need = 0;
     int db;
-    ssize_t n;
 
-    if(rpl_module_handle(pid, "libSceMbus.sprx", &handle) || !handle) {
-        rpl_log("%s: libSceMbus.sprx not loaded (pid %d)", comm, pid);
-        return 0;
-    }
-    addr = rpl_resolve_nid(pid, handle, NID_MBUS_DISC);
-    if(!addr) {
-        rpl_log("%s: could not resolve sceMbusDisconnectDevice (handle 0x%x)", comm, handle);
-        (*failed)++;
-        return -1;
-    }
-    // make sure the resolved address is actually inside libSceMbus before we
-    // write anything. a bogus nid lookup or a weird trampoline shouldn't turn
-    // into a random code patch.
-    if(rpl_module_bounds(pid, handle, &base, &mapsize)) {
-        rpl_log("%s: could not get libSceMbus bounds", comm);
-        (*failed)++;
-        return -1;
-    }
-    if(addr < base || (uint64_t)(addr - base) + sizeof(DISC_STUB) > mapsize) {
-        rpl_log("%s: resolved 0x%lx is outside libSceMbus [0x%lx, 0x%lx)",
-                comm, (long)addr, (long)base, (long)(base + (intptr_t)mapsize));
-        (*failed)++;
-        return -1;
-    }
-    if(rpl_mem_read(pid, addr, cur, sizeof(cur))) {
-        rpl_log("%s: could not read sceMbusDisconnectDevice at 0x%lx", comm, (long)addr);
-        (*failed)++;
-        return -1;
-    }
-    hexdump("", cur, 12, hex, sizeof(hex));
+    (void)serve_sock;
+    char hexo[40], hexr[40];
+    char line[160];
 
-    if(!memcmp(cur, DISC_STUB, sizeof(DISC_STUB))) {
-        rpl_log("%s: sceMbusDisconnectDevice at 0x%lx is already stubbed", comm, (long)addr);
-        return 0;
-    }
-    rpl_log("%s: patching sceMbusDisconnectDevice at 0x%lx (was %s)", comm, (long)addr, hex);
+    for(size_t i = 0; i < count; i++) {
+        const patch_spec_t *p = &specs[i];
 
-    // remember the original 3 bytes so restore can put them back this boot.
-    // if we can't record them, don't patch at all.
+        if(rpl_mem_read(pid, base + (intptr_t)p->offset, cur, p->size)) {
+            rpl_log("%s: read failed at +0x%x", p->id, p->offset);
+            return -1;
+        }
+        if(!memcmp(cur, p->repl, p->size)) {
+            rpl_log("%s: already applied at +0x%x", p->id, p->offset);
+            continue;
+        }
+        if(memcmp(cur, p->orig, p->size)) {
+            char hex[40];
+            to_hex(cur, p->size, hex, sizeof(hex));
+            rpl_log("%s: signature mismatch at +0x%x (have %s)", p->id, p->offset, hex);
+            return -1;
+        }
+        need++;
+    }
+    if(!need) return 0;
+
     db = open(RPL_PATCH_DB, O_WRONLY | O_CREAT | O_APPEND, 0644);
     if(db < 0) {
-        rpl_log("%s: open %s failed: %s (not patching)", comm, RPL_PATCH_DB, strerror(errno));
-        (*failed)++;
+        rpl_log("open %s failed: %s (not patching)", RPL_PATCH_DB, strerror(errno));
         return -1;
     }
-    n = snprintf(line, sizeof(line), "%d %lx %02x%02x%02x\n",
-                 (int)pid, (unsigned long)addr, cur[0], cur[1], cur[2]);
-    if(n <= 0 || write(db, line, (size_t)n) != n) {
-        rpl_log("%s: failed to record original bytes (not patching)", comm);
-        close(db);
-        (*failed)++;
-        return -1;
+    for(size_t i = 0; i < count; i++) {
+        const patch_spec_t *p = &specs[i];
+        ssize_t n;
+
+        if(rpl_mem_read(pid, base + (intptr_t)p->offset, cur, p->size)) {
+            close(db);
+            return -1;
+        }
+        if(!memcmp(cur, p->repl, p->size)) continue;
+
+        to_hex(p->orig, p->size, hexo, sizeof(hexo));
+        to_hex(p->repl, p->size, hexr, sizeof(hexr));
+        n = snprintf(line, sizeof(line), "%d %lx %s %s\n",
+                     (int)pid, (unsigned long)(base + (intptr_t)p->offset),
+                     hexo, hexr);
+        if(n <= 0 || write(db, line, (size_t)n) != n) {
+            rpl_log("failed to record original bytes for %s (not patching)", p->id);
+            close(db);
+            return -1;
+        }
     }
     close(db);
 
-    if(rpl_mem_write(pid, addr, DISC_STUB, sizeof(DISC_STUB))) {
-        rpl_log("%s: write failed", comm);
-        (*failed)++;
-        return -1;
+    for(size_t i = 0; i < count; i++) {
+        const patch_spec_t *p = &specs[i];
+
+        if(rpl_mem_read(pid, base + (intptr_t)p->offset, cur, p->size)) return -1;
+        if(!memcmp(cur, p->repl, p->size)) continue;
+
+        if(rpl_mem_write(pid, base + (intptr_t)p->offset, p->repl, p->size)) {
+            rpl_log("%s: write failed at +0x%x", p->id, p->offset);
+            return -1;
+        }
+        rpl_log("%s: patched SceShellUI+0x%x", p->id, p->offset);
     }
-    rpl_log("%s: stubbed sceMbusDisconnectDevice -> %02x %02x %02x",
-            comm, DISC_STUB[0], DISC_STUB[1], DISC_STUB[2]);
-    (*patched)++;
     return 0;
 }
 
-int rpl_run_patch_disconnect(int serve_sock) {
+static int do_bypass(int serve_sock, int include_controller) {
     uint32_t fw = kernel_get_fw_version();
-    int patched = 0, failed = 0;
+    pid_t pid = rpl_find_pid(BYPASS_PROC);
+    intptr_t base, mbase = 0;
+    size_t msize = 0;
+    int rc = 0;
 
-    rpl_log("=== rplc nodisconnect (fw 0x%08x) ===", fw);
-    for(size_t i = 0; TARGETS[i]; i++) {
-        pid_t pid = rpl_find_pid(TARGETS[i]);
-        if(pid < 0) {
-            rpl_log("%s: not running", TARGETS[i]);
-            continue;
-        }
-        patch_disconnect_one(pid, TARGETS[i], &patched, &failed);
+    rpl_log("=== rplc bypass (fw 0x%08x, controller=%d) ===", fw, include_controller);
+    if(pid < 0) {
+        rpl_log("%s is not running", BYPASS_PROC);
+        return -1;
     }
-    rpl_log("=== nodisconnect done: %d patched, %d failed ===", patched, failed);
+    base = kernel_dynlib_mapbase_addr(pid, 0);
+    if(!base) {
+        rpl_log("could not resolve %s map base", BYPASS_PROC);
+        return -1;
+    }
+    if(!rpl_module_bounds(pid, 0, &mbase, &msize)) {
+        if(mbase != base) base = mbase;
+        rpl_log("%s: pid=%d base=0x%lx size=0x%zx", BYPASS_PROC, pid, (long)base, msize);
+        for(size_t i = 0; i < sizeof(LEONARDO_PATCH) / sizeof(LEONARDO_PATCH[0]); i++) {
+            if((uint64_t)LEONARDO_PATCH[i].offset + LEONARDO_PATCH[i].size > msize) {
+                rpl_log("patch offset out of module bounds");
+                return -1;
+            }
+        }
+    } else {
+        rpl_log("%s: pid=%d base=0x%lx (bounds unavailable)", BYPASS_PROC, pid, (long)base);
+    }
+
+    rc = apply_specs(pid, base, LEONARDO_PATCH,
+                     sizeof(LEONARDO_PATCH) / sizeof(LEONARDO_PATCH[0]), serve_sock);
+    if(!rc && include_controller) {
+        rc = apply_specs(pid, base, CONTROLLER_PATCH,
+                         sizeof(CONTROLLER_PATCH) / sizeof(CONTROLLER_PATCH[0]), serve_sock);
+    }
+    rpl_log("=== bypass %s ===", rc ? "failed" : "done");
     rpl_serve_file(serve_sock, RPL_PATCH_DB, "patches.txt");
-    return failed ? -1 : 0;
+    return rc;
+}
+
+int rpl_run_bypass(int serve_sock) {
+    return do_bypass(serve_sock, 0);
+}
+
+int rpl_run_bypass_all(int serve_sock) {
+    return do_bypass(serve_sock, 1);
 }
 
 //-----------------------------------------------------------------------------
-// Purpose: undo the no-op patch within the same boot (or after a payload rerun).
+// Purpose: undo patches within the same boot.
+//
+// db line format: "<pid> <addr_hex> <orig_hex> <repl_hex>". stale entries from
+// earlier boots are skipped unless the current bytes still equal repl.
 //-----------------------------------------------------------------------------
 int rpl_run_restore(int serve_sock) {
     FILE *f;
@@ -153,33 +244,39 @@ int rpl_run_restore(int serve_sock) {
     while(fgets(line, sizeof(line), f)) {
         int pid = 0;
         unsigned long addr = 0;
-        unsigned int b[3];
-        uint8_t orig[3], cur[sizeof(orig)];
+        char orighex[64], replhex[64];
+        uint8_t orig[32], repl[32], cur[32];
+        int olen, rlen;
 
-        if(sscanf(line, "%d %lx %2x%2x%2x", &pid, &addr, &b[0], &b[1], &b[2]) != 5) continue;
-        orig[0] = (uint8_t)b[0];
-        orig[1] = (uint8_t)b[1];
-        orig[2] = (uint8_t)b[2];
+        if(sscanf(line, "%d %lx %63s %63s", &pid, &addr, orighex, replhex) != 4) {
+            rpl_log("skipping unparseable patch db line");
+            skipped++;
+            continue;
+        }
+        olen = from_hex(orighex, orig, sizeof(orig));
+        rlen = from_hex(replhex, repl, sizeof(repl));
+        if(olen <= 0 || olen != rlen) {
+            rpl_log("skipping bad hex in patch db");
+            skipped++;
+            continue;
+        }
         if(pid <= 1 || kill((pid_t)pid, 0)) {
             rpl_log("pid %d is gone, skipping 0x%lx", pid, addr);
             skipped++;
             continue;
         }
-        // the db survives reboots but our patch does not, and pids/addresses
-        // get reused. only touch the address if our stub is still there.
-        if(rpl_mem_read((pid_t)pid, (intptr_t)addr, cur, sizeof(cur)) ||
-           memcmp(cur, DISC_STUB, sizeof(DISC_STUB))) {
-            rpl_log("pid %d: 0x%lx no longer holds our stub, skipping (stale db)",
+        if(rpl_mem_read((pid_t)pid, (intptr_t)addr, cur, (size_t)olen) ||
+           memcmp(cur, repl, (size_t)olen)) {
+            rpl_log("pid %d: 0x%lx no longer holds our patch, skipping (stale db)",
                     pid, addr);
             skipped++;
             continue;
         }
-        if(rpl_mem_write((pid_t)pid, (intptr_t)addr, orig, sizeof(orig))) {
+        if(rpl_mem_write((pid_t)pid, (intptr_t)addr, orig, (size_t)olen)) {
             rpl_log("pid %d: restore at 0x%lx failed", pid, addr);
             failed++;
         } else {
-            rpl_log("pid %d: restored 0x%lx -> %02x %02x %02x", pid, addr,
-                    orig[0], orig[1], orig[2]);
+            rpl_log("pid %d: restored 0x%lx (%d bytes)", pid, addr, olen);
             restored++;
         }
     }
@@ -202,12 +299,10 @@ typedef struct probe {
 } probe_t;
 
 static const probe_t PROBES[] = {
-    // mbus - controller ownership / eviction
     {"libSceMbus.sprx", NID_MBUS_INIT, "sceMbusInit"},
     {"libSceMbus.sprx", NID_MBUS_BIND, "sceMbusBindDeviceWithUserId"},
     {"libSceMbus.sprx", NID_MBUS_INFO, "sceMbusGetDeviceInfo_"},
     {"libSceMbus.sprx", NID_MBUS_DISC, "sceMbusDisconnectDevice"},
-    // remote play service
     {"libSceRemoteplay.sprx", "SNVZmhY7H0g", "sceRemoteplayDisableInputDevice"},
     {"libSceRemoteplay.sprx", "jsi42lLQocg", "sceRemoteplayEnableInputDevice"},
     {"libSceRemoteplay.sprx", "6Lg4BNleJWc", "sceRemoteplayDisconnect"},
@@ -215,7 +310,6 @@ static const probe_t PROBES[] = {
     {"libSceRemoteplay.sprx", "pv4ZWTRweyI", "sceRemoteplayRegistCallback"},
     {"libSceRemoteplay.sprx", "pHzEzRZw3AE", "sceRemoteplayGetPrimaryUserId"},
     {"libSceRemoteplay.sprx", "ufesWMVX6iU", "sceRemoteplayGetMbusDeviceInfo"},
-    // pad / hid - input priority + co-pilot / merge ideas
     {"libScePad.sprx", "76EQfHq6VVM", "scePadSetIsCoPilot"},
     {"libScePad.sprx", "rZiqk1bQwr4", "scePadIsCoPilot"},
     {"libScePad.sprx", "Oi7FzRWFr0Y", "scePadSwitchConnection"},
@@ -224,13 +318,15 @@ static const probe_t PROBES[] = {
     {"libSceHidControl.sprx", "V3x+8S9k1vc", "sceHidControlDisconnectDevice"},
 };
 
+static const char *STATUS_TARGETS[] = {"SceShellCore", "SceShellUI", "SceRemotePlay", NULL};
+
 int rpl_run_status(int serve_sock) {
     uint32_t fw = kernel_get_fw_version();
 
     (void)serve_sock;
     rpl_log("=== rplc status (fw 0x%08x) ===", fw);
-    for(size_t t = 0; TARGETS[t]; t++) {
-        const char *comm = TARGETS[t];
+    for(size_t t = 0; STATUS_TARGETS[t]; t++) {
+        const char *comm = STATUS_TARGETS[t];
         pid_t pid = rpl_find_pid(comm);
         const char *cur_lib = NULL;
         uint32_t handle = 0;

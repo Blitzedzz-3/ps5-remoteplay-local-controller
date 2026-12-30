@@ -19,7 +19,7 @@
 //-----------------------------------------------------------------------------
 // Purpose: let the host helper pick the mode over the control socket.
 //
-// recv script sends "MODE nodisconnect\n" right after connecting. if there's
+// recv script sends "MODE bypass\n" right after connecting. if there's
 // nothing there (or no receiver at all) we fall back to /data/rplc/mode.txt and
 // then to "dump". keeps us from having to write files onto the ps5 every time.
 //-----------------------------------------------------------------------------
@@ -93,8 +93,8 @@ int main(void) {
     if(!modes[0]) {
         // no receiver and no mode file -> just apply the bypass, that's the
         // whole point of this thing. receiver can still override for dumps.
-        strcpy(modes, "nodisconnect");
-        rpl_log("rplc: no mode given, defaulting to nodisconnect");
+        strcpy(modes, "bypass");
+        rpl_log("rplc: no mode given, defaulting to bypass");
     }
 
     if(rpl_elevate()) {
@@ -104,13 +104,15 @@ int main(void) {
     }
 
     //-----------------------------------------------------------------------------
-    // run whatever modes were asked for, in order (e.g. "nodisconnect,dump").
+    // run whatever modes were asked for, in order (e.g. "bypass,dump").
     //-----------------------------------------------------------------------------
     for(tok = strtok_r(modes, ", \t\r\n", &save); tok; tok = strtok_r(NULL, ", \t\r\n", &save)) {
         if(!strcmp(tok, "dump")) {
             rpl_run_dump(sock);
-        } else if(!strcmp(tok, "nodisconnect")) {
-            rpl_run_patch_disconnect(sock);
+        } else if(!strcmp(tok, "bypass")) {
+            rpl_run_bypass(sock);
+        } else if(!strcmp(tok, "bypass-all")) {
+            rpl_run_bypass_all(sock);
         } else if(!strcmp(tok, "status")) {
             rpl_run_status(sock);
         } else if(!strcmp(tok, "modules")) {
