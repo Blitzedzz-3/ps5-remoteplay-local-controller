@@ -19,13 +19,13 @@ So eviction attempts return success without disconnecting anything, and the loca
 
 ## Modes
 
-Mode is chosen over the control socket (the receiver sends `MODE <mode>` on connect) or `/data/rplc/mode.txt`. Multiple modes can be comma-separated (`nodisconnect,dump`).
+Mode is chosen over the control socket (the receiver sends `MODE <mode>` on connect) or `/data/rplc/mode.txt`. Multiple modes can be comma-separated (`nodisconnect,dump`). If neither is present, it defaults to **`nodisconnect`**.
 
 | mode | what it does |
 | --- | --- |
-| `dump` (default) | raw-dumps mapped images of `SceShellCore`, `SceRemotePlay` and relevant libs to `/data/rplc/dumps/`, streams them to the receiver. |
+| `nodisconnect` (default) | stubs `sceMbusDisconnectDevice` (`WNxCIjZdcTo`) to `xor eax,eax; ret` in the `libSceMbus` copies used by SceShellCore / SceRemotePlay / SceShellUI. Records original bytes in `/data/rplc/patches.txt`. |
+| `dump` | raw-dumps mapped images of `SceShellCore`, `SceRemotePlay` and relevant libs to `/data/rplc/dumps/`, streams them to the receiver. |
 | `modules` | enumerates every loaded module in `SceShellCore`, `SceShellUI`, `SceRemotePlay`, scans for LoginMgr strings, dumps matches + main modules. |
-| `nodisconnect` | stubs `sceMbusDisconnectDevice` (`WNxCIjZdcTo`) to `xor eax,eax; ret` in the `libSceMbus` copies used by those processes. Records original bytes in `/data/rplc/patches.txt`. |
 | `status` | read-only: pids, module bases/paths, resolves Mbus / RemotePlay / Pad / HidControl NIDs. |
 | `restore` | puts the original bytes back using `/data/rplc/patches.txt` (same boot only). |
 
@@ -44,10 +44,22 @@ Output: `rplc.elf`.
 
 ## Run
 
+### No receiver (default `nodisconnect`)
+
+Just send the ELF to the console's elfldr:
+
+```sh
+nc -q 0 <ps5-ip> 9021 < rplc.elf
+```
+
+The payload waits ~2 s for a host receiver, finds none, applies `nodisconnect`, logs to `/data/rplc/rplc.log`, and shows a toast. No host helper needed.
+
+### With the receiver (dumps / other modes)
+
 1. Start the host receiver first. It retries until the payload connects and sends the mode over the socket:
 
    ```sh
-   python3 rplc_recv.py --host <ps5-ip> --mode nodisconnect
+   python3 rplc_recv.py --host <ps5-ip> --mode dump
    ```
 
 2. Send the ELF to the console's elfldr:
@@ -60,7 +72,7 @@ Output: `rplc.elf`.
 
 3. Start Remote Play, connect your controller directly to the PS5 and pick the same user. The stream should stay alive and the local controller should work.
 
-If no receiver is around, the payload still runs after an 8 s accept timeout and logs to `/data/rplc/rplc.log`. You can also write the mode to `/data/rplc/mode.txt` (host-sent mode takes priority).
+You can also write the mode to `/data/rplc/mode.txt` (host-sent mode takes priority).
 
 ## Notes
 

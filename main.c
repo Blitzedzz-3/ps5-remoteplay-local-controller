@@ -68,7 +68,9 @@ int main(void) {
     setvbuf(stderr, NULL, _IONBF, 0);
     rpl_log_init();
 
-    sock = rpl_serve_listen(RPL_PORT, 8000);
+    // short wait: a receiver that's running connects almost instantly, and
+    // without one we shouldn't sit here staring at the wall.
+    sock = rpl_serve_listen(RPL_PORT, 2000);
     if(sock >= 0) {
         dup2(sock, STDOUT_FILENO);
         dup2(sock, STDERR_FILENO);
@@ -89,8 +91,10 @@ int main(void) {
         }
     }
     if(!modes[0]) {
-        strcpy(modes, "dump");
-        rpl_log("rplc: no mode given, defaulting to dump");
+        // no receiver and no mode file -> just apply the bypass, that's the
+        // whole point of this thing. receiver can still override for dumps.
+        strcpy(modes, "nodisconnect");
+        rpl_log("rplc: no mode given, defaulting to nodisconnect");
     }
 
     if(rpl_elevate()) {
